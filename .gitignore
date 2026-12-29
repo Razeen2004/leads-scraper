@@ -1,0 +1,14 @@
+node_modules/
+dist/
+.env
+.env.*
+!.env.example
+*.log
+backend/.env
+# harvester output and caches
+harvester/out*/
+**/out_*/
+.claude/
+.DS_Store
+design/
+tools/

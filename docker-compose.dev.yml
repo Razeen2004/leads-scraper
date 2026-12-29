@@ -1,0 +1,19 @@
+# Development only: just the database, published on 5432 for `npm run dev` (see start.ps1). The real install is docker-compose.yml.
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: scrapier
+      POSTGRES_PASSWORD: scrapier_dev
+      POSTGRES_DB: scrapier
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U scrapier"]
+      interval: 5s
+      retries: 10
+volumes:
+  pgdata:

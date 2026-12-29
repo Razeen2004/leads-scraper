@@ -1,0 +1,8 @@
+**/node_modules
+**/dist
+**/.env
+design
+tools
+backend/test
+harvester/out*
+.git

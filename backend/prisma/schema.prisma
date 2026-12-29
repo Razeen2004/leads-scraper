@@ -1,0 +1,433 @@
+// Scrapier platform data model. PostgreSQL.
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum Role {
+  ADMIN
+  MANAGER
+  ANALYST
+  VIEWER
+}
+
+enum SearchStatus {
+  QUEUED
+  RUNNING
+  DONE
+  FAILED
+  CANCELLED
+}
+
+enum LeadStatus {
+  NEW
+  QUALIFIED
+  CONTACTED
+  WON
+  LOST
+}
+
+enum LimitScope {
+  GLOBAL
+  USER
+  MODULE
+}
+
+model User {
+  id           String   @id @default(cuid())
+  email        String   @unique
+  name         String
+  passwordHash String
+  role         Role     @default(ANALYST)
+  active       Boolean  @default(true)
+  createdAt    DateTime @default(now())
+
+  searches    Search[]
+  leads       Lead[]        @relation("AssignedLeads")
+  notes       Note[]
+  collections Collection[]
+  apiCalls    ApiCall[]
+  activity    ActivityLog[]
+  audits      Audit[]
+  engineRuns  EngineRun[]
+  tasks       Task[]
+  harvestJobs HarvestJob[]
+  notificationStates NotificationState[]
+  memberships        WorkspaceMember[]
+  activeWorkspaceId  String?
+}
+
+// A separate set of leads, searches, collections, tasks, runs and activity. Credits and provider limits stay account-wide.
+model Workspace {
+  id        String   @id @default(cuid())
+  name      String
+  createdAt DateTime @default(now())
+
+  members     WorkspaceMember[]
+  searches    Search[]
+  leads       Lead[]
+  collections Collection[]
+  tasks       Task[]
+  engineRuns  EngineRun[]
+  audits      Audit[]
+  activity    ActivityLog[]
+  harvests    HarvestJob[]
+}
+
+model WorkspaceMember {
+  workspaceId String
+  userId      String
+  addedAt     DateTime  @default(now())
+  workspace   Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  user        User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([workspaceId, userId])
+}
+
+// Every Scrapier call is recorded here. This is the credit ledger the budget guard reads.
+model ApiCall {
+  id         String   @id @default(cuid())
+  createdAt  DateTime @default(now())
+  userId     String?
+  searchId   String?
+  runId      String?
+  module     String // e.g. "leads", "auditor"
+  endpoint   String // scrapier slug, e.g. "google-maps"
+  cacheKey   String
+  credits    Int // credits charged (0 for failed or cached calls)
+  ok         Boolean
+  cached     Boolean  @default(false)
+  statusText String   @default("ok")
+  durationMs Int      @default(0)
+
+  user   User?   @relation(fields: [userId], references: [id], onDelete: SetNull)
+  search Search? @relation(fields: [searchId], references: [id], onDelete: SetNull)
+  run    EngineRun? @relation(fields: [runId], references: [id], onDelete: SetNull)
+
+  @@index([createdAt])
+  @@index([userId, createdAt])
+  @@index([module, createdAt])
+}
+
+// Response cache so re-running a request never pays twice.
+model ApiCache {
+  key       String   @id
+  endpoint  String
+  response  Json
+  createdAt DateTime @default(now())
+}
+
+model CreditLimit {
+  id             String     @id @default(cuid())
+  scope          LimitScope
+  subject        String     @default("*") // user id for USER, module name for MODULE, "*" for GLOBAL
+  dailyCredits Int
+  updatedAt      DateTime   @updatedAt
+
+  @@unique([scope, subject])
+}
+
+model Search {
+  id         String       @id @default(cuid())
+  createdAt  DateTime     @default(now())
+  startedAt  DateTime?
+  finishedAt DateTime?
+  userId     String
+  name       String
+  query      String
+  location   String
+  maxResults Int
+  budget     Int // hard credit cap for this search
+  spent      Int          @default(0)
+  status     SearchStatus @default(QUEUED)
+  found      Int          @default(0)
+  error      String?
+  saved      Boolean      @default(false)
+  tag        String? // stamped on every lead this search finds
+
+  user     User      @relation(fields: [userId], references: [id])
+  leads    Lead[]
+  apiCalls ApiCall[]
+
+  @@index([userId, createdAt])
+  workspaceId String
+  workspace   Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  @@index([workspaceId, createdAt])
+}
+
+model Lead {
+  id           String     @id @default(cuid())
+  createdAt    DateTime   @default(now())
+  searchId     String
+  placeId      String
+  name         String
+  category     String     @default("")
+  address      String     @default("")
+  phone        String     @default("")
+  website      String     @default("")
+  domain       String     @default("")
+  rating       Float?
+  reviews      Int?
+  email        String     @default("")
+  score        Int        @default(0)
+  signals      Json       @default("[]")
+  audit        Json? // seo-audit-tool result summary, filled on demand
+  tags         String[]   @default([]) // labels set by the task that found the lead; later tasks can target a tag
+  intel        Json       @default("{}") // per-lead results of SEO, GEO, jobs, sales and ads tasks, keyed by kind
+  status       LeadStatus @default(NEW)
+  assignedToId String?
+  contactedAt  DateTime?
+  wonAt        DateTime?
+
+  search      Search           @relation(fields: [searchId], references: [id], onDelete: Cascade)
+  assignedTo  User?            @relation("AssignedLeads", fields: [assignedToId], references: [id], onDelete: SetNull)
+  notes       Note[]
+  collections CollectionLead[]
+
+  @@unique([searchId, placeId])
+  @@index([score])
+  @@index([tags], type: Gin)
+  @@index([status])
+  workspaceId String
+  workspace   Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  @@index([workspaceId, score])
+}
+
+model Note {
+  id        String   @id @default(cuid())
+  createdAt DateTime @default(now())
+  leadId    String
+  userId    String
+  body      String
+  lead      Lead     @relation(fields: [leadId], references: [id], onDelete: Cascade)
+  user      User     @relation(fields: [userId], references: [id])
+}
+
+model Collection {
+  id        String           @id @default(cuid())
+  createdAt DateTime         @default(now())
+  userId    String
+  name      String
+  description String   @default("")
+  user      User             @relation(fields: [userId], references: [id])
+  leads     CollectionLead[]
+  workspaceId String
+  workspace   Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  @@index([workspaceId])
+}
+
+model CollectionLead {
+  collectionId String
+  leadId       String
+  addedAt      DateTime   @default(now())
+  collection   Collection @relation(fields: [collectionId], references: [id], onDelete: Cascade)
+  lead         Lead       @relation(fields: [leadId], references: [id], onDelete: Cascade)
+
+  @@id([collectionId, leadId])
+}
+
+model ActivityLog {
+  id        String   @id @default(cuid())
+  createdAt DateTime @default(now())
+  userId    String?
+  action    String // e.g. "search.created", "lead.status"
+  target    String   @default("")
+  meta      Json     @default("{}")
+  user      User?    @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([createdAt])
+  workspaceId String?
+  workspace   Workspace? @relation(fields: [workspaceId], references: [id], onDelete: SetNull)
+  @@index([workspaceId, createdAt])
+}
+
+// A website audit (Scrapier seo-audit-tool, homepage). Scores are computed by lib/audit.js.
+model Audit {
+  id            String   @id @default(cuid())
+  createdAt     DateTime @default(now())
+  userId        String
+  url           String
+  domain        String
+  health        Int
+  seo           Int
+  tech          Int
+  issues        Json
+  opportunities Json
+  raw           Json
+
+  user User @relation(fields: [userId], references: [id])
+
+  @@index([createdAt])
+  @@index([domain])
+  workspaceId String
+  workspace   Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  @@index([workspaceId, createdAt])
+}
+
+enum EngineRunStatus {
+  QUEUED
+  RUNNING
+  DONE
+  FAILED
+  CANCELLED
+}
+
+// One execution of an intelligence engine (ads, keywords, rank, geo, jobs, sales, contacts).
+// Every Scrapier call it makes is capped by `budget` and recorded in ApiCall.
+model EngineRun {
+  id         String          @id @default(cuid())
+  createdAt  DateTime        @default(now())
+  startedAt  DateTime?
+  finishedAt DateTime?
+  userId     String
+  engine     String
+  label      String          @default("")
+  input      Json
+  budget     Int
+  spent      Int             @default(0)
+  status     EngineRunStatus @default(QUEUED)
+  summary    Json            @default("{}")
+  note       String?
+
+  user     User           @relation(fields: [userId], references: [id])
+  records  EngineRecord[]
+  apiCalls ApiCall[]
+
+  @@index([engine, createdAt])
+  @@index([userId, createdAt])
+  workspaceId String
+  workspace   Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  @@index([workspaceId, engine, createdAt])
+}
+
+// One result row produced by a run. `kind` says what `data` holds (ad_profile, keyword, rank, geo, job, company, contact).
+model EngineRecord {
+  id        String   @id @default(cuid())
+  createdAt DateTime @default(now())
+  runId     String
+  kind      String
+  key       String
+  score     Int?
+  data      Json
+  run       EngineRun @relation(fields: [runId], references: [id], onDelete: Cascade)
+
+  @@index([runId, kind])
+  @@index([kind, key])
+}
+
+// A scheduled job. type: LEAD (a Google Maps search), AUDIT (audit leads that have none), ADS (refresh looked-up advertisers).
+// `budget` is a hard credit cap for every run. sched = { freq: ONCE|DAILY|WEEKLY|MONTHLY, days: [0-6], time: "HH:MM" }.
+model Task {
+  id         String    @id @default(cuid())
+  createdAt  DateTime  @default(now())
+  userId     String
+  name       String
+  type       String
+  config     Json
+  sched      Json
+  budget     Int
+  paused     Boolean   @default(false)
+  nextRunAt  DateTime?
+  lastRunAt  DateTime?
+  lastStatus String?
+
+  user User      @relation(fields: [userId], references: [id])
+  runs TaskRun[]
+
+  @@index([nextRunAt])
+  workspaceId String
+  workspace   Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  @@index([workspaceId])
+}
+
+model TaskRun {
+  id         String    @id @default(cuid())
+  taskId     String
+  startedAt  DateTime  @default(now())
+  finishedAt DateTime?
+  status     String    @default("RUNNING") // RUNNING | DONE | FAILED
+  manual     Boolean   @default(false)
+  spent      Int       @default(0)
+  result     Json      @default("{}")
+  log        Json      @default("[]")
+
+  task Task @relation(fields: [taskId], references: [id], onDelete: Cascade)
+
+  @@index([taskId, startedAt])
+}
+
+// Workspace-wide settings as one JSON document per key (see lib/settings.js for the shape and defaults).
+model Setting {
+  key       String   @id
+  value     Json
+  updatedAt DateTime @updatedAt
+}
+
+// Something worth telling people about. userId = who it is for (null = everyone); adminOnly limits it to admins.
+// Read and dismissed are tracked per person in NotificationState. dedupeKey stops the same alert repeating.
+model Notification {
+  id        String   @id @default(cuid())
+  createdAt DateTime @default(now())
+  kind      String // search | alert | task | lead | provider | team
+  title     String
+  body      String
+  href      String   @default("")
+  cta       String   @default("")
+  userId    String?
+  adminOnly Boolean  @default(false)
+  dedupeKey String?  @unique
+
+  states NotificationState[]
+
+  @@index([createdAt])
+}
+
+model NotificationState {
+  notificationId String
+  userId         String
+  read           Boolean @default(false)
+  dismissed      Boolean @default(false)
+
+  notification Notification @relation(fields: [notificationId], references: [id], onDelete: Cascade)
+  user         User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([notificationId, userId])
+}
+
+// One run of the Python harvester (houston-web-leads/harvest.py) for one market, started from the Harvest page.
+model HarvestJob {
+  id            String    @id @default(cuid())
+  createdAt     DateTime  @default(now())
+  startedAt     DateTime?
+  finishedAt    DateTime?
+  userId        String
+  market        String
+  label         String
+  budget        Int // credit cap for discovery, passed to --budget
+  contactBudget Int       @default(0) // credit cap for the email crawl, passed to --contact-budget
+  spent         Int       @default(0) // credits this run has used so far (from the harvester's own log)
+  loggedSpent   Int       @default(0) // part of `spent` already written to the usage ledger
+  status        String    @default("QUEUED") // QUEUED | RUNNING | DONE | STOPPED | FAILED
+  pid           Int?
+  outDir        String
+  queriesDone   Int       @default(0)
+  queriesTotal  Int       @default(0)
+  leads         Int       @default(0)
+  pure          Int       @default(0)
+  phase         String    @default("")
+  autoImport    Boolean   @default(true)
+  importedAt    DateTime?
+  imported      Json?
+  tag           String
+  error         String?
+
+  user        User      @relation(fields: [userId], references: [id])
+  workspaceId String
+  workspace   Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  @@index([workspaceId, createdAt])
+}
